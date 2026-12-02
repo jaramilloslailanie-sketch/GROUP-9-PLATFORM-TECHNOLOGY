@@ -1,17 +1,14 @@
-"""Page Replacement Simulator - Tkinter GUI (portrait layout)
+"""Page Replacement Simulator - Tkinter GUI
 
 Algorithms   FIFO, LRU, Optimal
-Playback     play / pause / replay, step forward and back, scrubber, speed control
-Views        per-algorithm tables, comparison chart + fault timeline
-Extras       colour-coded pages, live input hints, random strings,
-             CSV export, copy summary, dark theme, keyboard shortcuts
+Views        per-algorithm tables (sticky header), comparison chart + fault timeline
 """
 
-import csv
+import colorsys
 import math
-import random
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, font as tkfont
+from functools import lru_cache
+from tkinter import ttk, messagebox, font as tkfont
 
 
 # ---------------------------------------------------------------- algorithms
@@ -93,14 +90,31 @@ DEFAULT_REF = "7 0 1 2 0 3 0 4 2 3 0 3 2"
 
 # -------------------------------------------------------------------- colors
 DARK = dict(
-    bg="#0a0e17", card="#121929", field="#0a0e17", fg="#eef2ff", muted="#8892ab",
-    border="#212b40", head="#1b2540", empty="#172036", grid="#1c2640",
-    hit="#0e3a2d", hit_fg="#4ade9f", miss="#3d1a29", miss_fg="#ff7b93",
-    banner="#0e1423", banner_sub="#7f8aa8", accent="#7c5cff", accent_hover="#9179ff",
+    bg="#0b0f19", card="#111827", field="#0b1020", fg="#f1f5f9", muted="#94a3b8",
+    border="#243049", head="#1a2440", empty="#151d30", grid="#1e2a44",
+    hit="#10372b", hit_fg="#34d399", miss="#3f1d2b", miss_fg="#fb7185",
+    banner="#0e1424", banner_sub="#8190b0", accent="#8b7cff", accent_hover="#a398ff",
 )
-TINTS_DARK = ["#1f2a52", "#43331f", "#1b3a35", "#3d2650", "#3f3c1c",
-              "#1a3646", "#472530", "#2c2760", "#2c3b1f", "#38302a"]
-BAR_COLORS = {"FIFO": "#6c8cff", "LRU": "#ffb454", "Optimal": "#4ade9f"}
+BAR_COLORS = {"FIFO": "#60a5fa", "LRU": "#fbbf24", "Optimal": "#f472b6"}
+
+# Preferred font stacks (first installed one wins)
+SANS = ("Inter", "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Helvetica Neue",
+        "Ubuntu", "Noto Sans", "DejaVu Sans")
+MONO = ("Cascadia Mono", "Consolas", "SF Mono", "Menlo", "JetBrains Mono",
+        "DejaVu Sans Mono", "Courier New")
+
+
+@lru_cache(maxsize=None)
+def page_colors(n):
+    """(background, text) pair for a page number; hues are spread by the golden ratio so
+    neighbouring pages always look different and any page number gets a colour."""
+    h = (n * 0.61803398875) % 1.0
+
+    def hx(light, sat):
+        r, g, b = colorsys.hls_to_rgb(h, light, sat)
+        return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
+    return hx(0.23, 0.42), hx(0.82, 0.75)
 
 
 def rrect(cv, x1, y1, x2, y2, r=6, **kw):
@@ -116,55 +130,47 @@ class App(tk.Tk):
         super().__init__()
         self.title("Page Replacement Simulator")
         height = min(1000, self.winfo_screenheight() - 80)
-        self.geometry(f"780x{height}")
-        self.minsize(660, 640)
+        width = min(1400, self.winfo_screenwidth() - 40)
+        self.geometry(f"{width}x{height}")
+        self.minsize(1060, 680)
 
         available = set(tkfont.families())
-        self.family = next((f for f in ("Inter", "Segoe UI Variable Text", "Segoe UI",
-                                        "SF Pro Text", "Helvetica Neue", "Ubuntu",
-                                        "DejaVu Sans") if f in available),
-                           "TkDefaultFont")
+        self.family = next((f for f in SANS if f in available), "TkDefaultFont")
+        self.mono = next((f for f in MONO if f in available), "TkFixedFont")
         self.p = DARK
         self.style = ttk.Style(self)
         self.style.theme_use("clam")
 
         self.results = None        # (pages, frames, {name: (history, flags, evicted)})
         self.faults = {}
-        self.shown, self.total = 0, 0     # rows revealed / total references
-        self.playing = False
-        self.anim_job = None
-        self._lock = False                # guards scrubber callbacks
-        self._reg = []                    # (widget, role) pairs recolored on theme change
+        self._reg = []             # (widget, role) pairs recolored by apply_theme
+        self.sum_rows = {}         # name -> (value label, badge label)
+        self.heads = {}            # name -> sticky header canvas
 
         self._build_banner()
-        body = ttk.Frame(self, padding=(20, 16, 20, 10))
+        body = ttk.Frame(self, padding=(22, 18, 22, 12))
         body.pack(fill="both", expand=True)
-        self._build_inputs(body)
-        self._build_playback(body)
-        self._build_footer(body)          # packed at the bottom first
-        self._build_tabs(body)
+        left = ttk.Frame(body)                       # inputs on the left
+        left.pack(side="left", fill="y", padx=(0, 20))
+        right = ttk.Frame(body)                      # output on the right
+        right.pack(side="left", fill="both", expand=True)
+        self._build_inputs(left)
+        self._build_summary(left)
+        self._build_footer(left)
+        self._build_tabs(right)
 
         self.bind("<Return>", lambda e: self.run())
-        self.bind("<space>", lambda e: None if self._typing() else self._toggle_play())
-        self.bind("<Left>", lambda e: None if self._typing() else self._goto(self.shown - 1))
-        self.bind("<Right>", lambda e: None if self._typing() else self._goto(self.shown + 1))
-        self.bind("<Home>", lambda e: None if self._typing() else self._goto(0))
-        self.bind("<End>", lambda e: None if self._typing() else self._goto(self.total))
         self.apply_theme()
-        self._update_hint()
 
     def F(self, size=10, weight="normal"):
         return (self.family, size, weight)
 
+    def M(self, size=10, weight="normal"):
+        return (self.mono, size, weight)
+
     def reg(self, widget, role):
         self._reg.append((widget, role))
         return widget
-
-    def _typing(self):
-        try:
-            return isinstance(self.focus_get(), (tk.Entry, ttk.Entry, ttk.Spinbox))
-        except KeyError:
-            return True
 
     def _card(self, parent, **pack):
         wrap = self.reg(tk.Frame(parent, highlightthickness=1), "bordered")
@@ -175,17 +181,23 @@ class App(tk.Tk):
 
     # -- banner
     def _build_banner(self):
-        bar = self.reg(tk.Frame(self, padx=24, pady=18), "banner")
+        bar = self.reg(tk.Frame(self, padx=26, pady=18), "banner")
         bar.pack(fill="x")
-        self.reg(tk.Label(bar, text="\u25c6", font=self.F(22, "bold")),
+        self.reg(tk.Label(bar, text="\u25c6", font=self.F(24, "bold")),
                  "banner_icon").pack(side="left", padx=(0, 14))
         left = self.reg(tk.Frame(bar), "banner")
         left.pack(side="left")
         self.reg(tk.Label(left, text="Page Replacement Simulator",
-                          font=self.F(17, "bold"), anchor="w"), "banner_title").pack(anchor="w")
+                          font=self.F(20, "bold"), anchor="w"), "banner_title").pack(anchor="w")
         self.reg(tk.Label(left, text="Compare FIFO, LRU and Optimal "
                                      "on the same reference string",
-                          font=self.F(10), anchor="w"), "banner_sub").pack(anchor="w")
+                          font=self.F(11), anchor="w"), "banner_sub").pack(anchor="w")
+
+        chips = self.reg(tk.Frame(bar), "banner")
+        chips.pack(side="right")
+        for name in ALGORITHMS:
+            self.reg(tk.Label(chips, text="\u25cf " + name, font=self.F(10, "bold")),
+                     "chip:" + name).pack(side="left", padx=(16, 0))
         self.reg(tk.Frame(self, height=2), "accent_line").pack(fill="x")
 
     # -- input panel
@@ -196,132 +208,108 @@ class App(tk.Tk):
                 row=0, column=col, sticky="w", padx=(0 if col == 0 else 14, 0))
 
         self.ref_var = tk.StringVar(value=DEFAULT_REF)
-        ttk.Entry(frm, textvariable=self.ref_var, width=26).grid(
-            row=1, column=0, sticky="we", pady=(6, 0))
+        ttk.Entry(frm, textvariable=self.ref_var, width=22, font=self.M(12)).grid(
+            row=1, column=0, sticky="we", pady=(8, 0))
         self.frames_var = tk.IntVar(value=3)
-        ttk.Spinbox(frm, from_=1, to=10, textvariable=self.frames_var, width=5).grid(
-            row=1, column=1, sticky="w", padx=(14, 0), pady=(6, 0))
+        ttk.Spinbox(frm, from_=1, to=10, textvariable=self.frames_var, width=4,
+                    font=self.M(12)).grid(row=1, column=1, sticky="w", padx=(14, 0),
+                                          pady=(8, 0))
+        ttk.Label(frm, text="Separate page numbers with spaces or commas.",
+                  style="Muted.Card.TLabel", font=self.F(9)).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         btns = ttk.Frame(frm, style="Card.TFrame")
-        btns.grid(row=2, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        btns.grid(row=3, column=0, columnspan=2, sticky="we", pady=(16, 0))
         ttk.Button(btns, text="Run simulation", style="Accent.TButton", takefocus=False,
-                   command=self.run).pack(side="left")
-        ttk.Button(btns, text="Random", style="Ghost.TButton", takefocus=False,
-                   command=self.randomize).pack(side="left", padx=(8, 0))
+                   command=self.run).pack(side="left", fill="x", expand=True)
         ttk.Button(btns, text="Clear", style="Ghost.TButton", takefocus=False,
                    command=self.clear).pack(side="left", padx=(8, 0))
-
-        opts = ttk.Frame(frm, style="Card.TFrame")
-        opts.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
-        self.auto_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opts, text="Auto-play on run", variable=self.auto_var,
-                        style="Card.TCheckbutton", takefocus=False).pack(side="left")
-        self.color_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opts, text="Colour-code pages", variable=self.color_var,
-                        style="Card.TCheckbutton", takefocus=False,
-                        command=self._redraw_current).pack(side="left", padx=(18, 0))
-
-        self.hint = ttk.Label(frm, text="", style="Muted.Card.TLabel", wraplength=640)
-        self.hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
         frm.columnconfigure(0, weight=1)
-        self.ref_var.trace_add("write", self._update_hint)
-        self.frames_var.trace_add("write", self._update_hint)
 
-    # -- playback controls
-    def _build_playback(self, parent):
-        frm = self._card(parent, pady=(12, 0))
-        row = ttk.Frame(frm, style="Card.TFrame")
-        row.pack(fill="x")
-        for text, cmd in (("\u00ab First", lambda: self._goto(0)),
-                          ("\u2039 Prev", lambda: self._goto(self.shown - 1))):
-            ttk.Button(row, text=text, style="Small.TButton", takefocus=False,
-                       command=cmd).pack(side="left", padx=(0, 6))
-        self.play_btn = ttk.Button(row, text="Play", style="AccentS.TButton", width=8,
-                                   takefocus=False, command=self._toggle_play)
-        self.play_btn.pack(side="left", padx=(0, 6))
-        for text, cmd in (("Next \u203a", lambda: self._goto(self.shown + 1)),
-                          ("Last \u00bb", lambda: self._goto(self.total))):
-            ttk.Button(row, text=text, style="Small.TButton", takefocus=False,
-                       command=cmd).pack(side="left", padx=(0, 6))
+    # -- faults at a glance
+    def _build_summary(self, parent):
+        frm = self._card(parent, pady=(14, 0))
+        ttk.Label(frm, text="FAULTS AT A GLANCE", style="Cap.Card.TLabel").pack(anchor="w")
+        for name in ALGORITHMS:
+            row = ttk.Frame(frm, style="Card.TFrame")
+            row.pack(fill="x", pady=(10, 0))
+            self.reg(tk.Label(row, text="\u25cf", font=self.F(12)),
+                     "dot:" + name).pack(side="left")
+            self.reg(tk.Label(row, text=name, font=self.F(11, "bold"), anchor="w"),
+                     "card_fg").pack(side="left", padx=(6, 0))
+            val = self.reg(tk.Label(row, text="-", font=self.M(11), anchor="e"), "card_muted")
+            val.pack(side="right")
+            badge = self.reg(tk.Label(row, text="", font=self.F(9, "bold")), "badge")
+            badge.pack(side="right", padx=(0, 10))
+            self.sum_rows[name] = (val, badge)
 
-        self.speed_var = tk.DoubleVar(value=5)
-        ttk.Scale(row, from_=1, to=10, variable=self.speed_var, length=110,
-                  style="Card.Horizontal.TScale").pack(side="right")
-        ttk.Label(row, text="Speed", style="Muted.Card.TLabel").pack(side="right", padx=(0, 8))
-
-        row2 = ttk.Frame(frm, style="Card.TFrame")
-        row2.pack(fill="x", pady=(14, 0))
-        self.step_lbl = ttk.Label(row2, text="Step 0 / 0", style="Card.TLabel", width=14,
-                                  anchor="e")
-        self.step_lbl.pack(side="right", padx=(10, 0))
-        self.scrub = ttk.Scale(row2, from_=0, to=1, orient="horizontal",
-                               style="Card.Horizontal.TScale", command=self._on_scrub)
-        self.scrub.pack(side="left", fill="x", expand=True)
-
-    # -- footer (status + export)
+    # -- footer (status only)
     def _build_footer(self, parent):
         foot = ttk.Frame(parent)
-        foot.pack(side="bottom", fill="x", pady=(10, 0))
+        foot.pack(fill="x", pady=(14, 0))
         self.status = ttk.Label(foot, text="Enter a reference string and press Run.",
-                                style="Muted.TLabel", wraplength=480, justify="left")
+                                style="Muted.TLabel", wraplength=300, justify="left")
         self.status.pack(side="left")
-        ttk.Button(foot, text="Copy summary", style="Small.TButton", takefocus=False,
-                   command=self.copy_summary).pack(side="right")
-        ttk.Button(foot, text="Export CSV", style="Small.TButton", takefocus=False,
-                   command=self.export_csv).pack(side="right", padx=(0, 6))
 
     # -- result tabs
-    def _scroll_canvas(self, parent):
+    def _scroll_canvas(self, parent, with_head=False):
         holder = ttk.Frame(parent, style="Card.TFrame")
         holder.pack(fill="both", expand=True)
+        holder.columnconfigure(0, weight=1)
+        holder.rowconfigure(1, weight=1)
+        head = None
+        if with_head:
+            head = self.reg(tk.Canvas(holder, height=40, highlightthickness=0), "canvas")
+            head.grid(row=0, column=0, sticky="ew")
         cv = self.reg(tk.Canvas(holder, highlightthickness=0, yscrollincrement=40), "canvas")
         vbar = ttk.Scrollbar(holder, orient="vertical", command=cv.yview)
         cv.configure(yscrollcommand=vbar.set)
-        vbar.pack(side="right", fill="y")
-        cv.pack(side="left", fill="both", expand=True)
-        cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        cv.grid(row=1, column=0, sticky="nsew")
+        vbar.grid(row=1, column=1, sticky="ns")
+        cv.bind("<MouseWheel>",
+                lambda e: cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         cv.bind("<Button-4>", lambda e: cv.yview_scroll(-1, "units"))
         cv.bind("<Button-5>", lambda e: cv.yview_scroll(1, "units"))
-        return cv
+        return head, cv
 
     def _build_tabs(self, parent):
         self.nb = ttk.Notebook(parent)
-        self.nb.pack(fill="both", expand=True, pady=(14, 0))
+        self.nb.pack(fill="both", expand=True)
 
         self.canvases, self.stat_values = {}, {}
         for name in ALGORITHMS:
-            tab = ttk.Frame(self.nb, style="Card.TFrame", padding=16)
+            tab = ttk.Frame(self.nb, style="Card.TFrame", padding=18)
             self.nb.add(tab, text=name)
 
             ttk.Label(tab, text=DESCRIPTIONS[name], style="Muted.Card.TLabel",
-                      wraplength=660, justify="left").pack(anchor="w")
+                      wraplength=700, justify="left").pack(anchor="w")
 
             cards = ttk.Frame(tab, style="Card.TFrame")
-            cards.pack(fill="x", pady=14)
+            cards.pack(fill="x", pady=16)
             self.stat_values[name] = {}
             specs = [("faults", "Page faults", "miss_fg"), ("hits", "Page hits", "hit_fg"),
                      ("hit_ratio", "Hit ratio", "fg"), ("evictions", "Evictions", "fg")]
             for col, (key, title, colour) in enumerate(specs):
-                card = self.reg(tk.Frame(cards, padx=14, pady=10, highlightthickness=1),
+                card = self.reg(tk.Frame(cards, padx=16, pady=12, highlightthickness=1),
                                 "stat_card")
-                card.grid(row=0, column=col, sticky="we", padx=(0 if col == 0 else 10, 0))
+                card.grid(row=0, column=col, sticky="we", padx=(0 if col == 0 else 12, 0))
                 cards.columnconfigure(col, weight=1, uniform="stat")
                 self.reg(tk.Frame(card, height=3), "stat_bar:" + colour).pack(
-                    fill="x", pady=(0, 8))
-                self.reg(tk.Label(card, text=title, font=self.F(9), anchor="w"),
+                    fill="x", pady=(0, 10))
+                self.reg(tk.Label(card, text=title, font=self.F(10), anchor="w"),
                          "stat_title").pack(anchor="w")
-                val = self.reg(tk.Label(card, text="-", font=self.F(20, "bold"),
+                val = self.reg(tk.Label(card, text="-", font=self.F(24, "bold"),
                                         anchor="w"), "stat_value:" + colour)
                 val.pack(anchor="w")
                 self.stat_values[name][key] = val
 
-            cv = self._scroll_canvas(tab)
+            head, cv = self._scroll_canvas(tab, with_head=True)
             cv.bind("<Configure>", lambda e, n=name: self._redraw_table(n))
-            self.canvases[name] = cv
+            self.canvases[name], self.heads[name] = cv, head
 
         cmp_tab = ttk.Frame(self.nb, style="Card.TFrame", padding=10)
         self.nb.add(cmp_tab, text="Compare")
-        self.cmp_canvas = self._scroll_canvas(cmp_tab)
+        _, self.cmp_canvas = self._scroll_canvas(cmp_tab)
         self.cmp_canvas.bind("<Configure>", lambda e: self._draw_compare())
 
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._redraw_current())
@@ -332,7 +320,7 @@ class App(tk.Tk):
         s, fam = self.style, self.family
         self.configure(bg=p["bg"])
 
-        s.configure(".", background=p["bg"], foreground=p["fg"], font=(fam, 10))
+        s.configure(".", background=p["bg"], foreground=p["fg"], font=(fam, 11))
         s.configure("TFrame", background=p["bg"])
         s.configure("Card.TFrame", background=p["card"])
         s.configure("TLabel", background=p["bg"], foreground=p["fg"])
@@ -340,48 +328,39 @@ class App(tk.Tk):
         s.configure("Card.TLabel", background=p["card"], foreground=p["fg"])
         s.configure("Muted.Card.TLabel", background=p["card"], foreground=p["muted"])
         s.configure("Cap.Card.TLabel", background=p["card"], foreground=p["muted"],
-                    font=(fam, 8, "bold"))
-        s.configure("Err.Card.TLabel", background=p["card"], foreground=p["miss_fg"])
+                    font=(fam, 9, "bold"))
 
         field = dict(fieldbackground=p["field"], foreground=p["fg"], bordercolor=p["border"],
                      lightcolor=p["border"], darkcolor=p["border"], insertcolor=p["fg"],
-                     padding=8, arrowcolor=p["fg"], background=p["border"])
+                     padding=8, arrowcolor=p["muted"], background=p["head"])
         for w in ("TEntry", "TSpinbox"):
             s.configure(w, **field)
             s.map(w, bordercolor=[("focus", p["accent"])],
                   lightcolor=[("focus", p["accent"])], darkcolor=[("focus", p["accent"])])
 
         s.configure("Accent.TButton", background=p["accent"], foreground="#ffffff",
-                    borderwidth=0, padding=(20, 10), font=(fam, 10, "bold"),
+                    borderwidth=0, padding=(22, 11), font=(fam, 11, "bold"),
                     focuscolor=p["accent"])
         s.map("Accent.TButton", background=[("active", p["accent_hover"])])
-        s.configure("AccentS.TButton", background=p["accent"], foreground="#ffffff",
-                    borderwidth=0, padding=(12, 6), font=(fam, 10, "bold"),
-                    focuscolor=p["accent"])
-        s.map("AccentS.TButton", background=[("active", p["accent_hover"])])
         btn = dict(background=p["head"], foreground=p["fg"], borderwidth=0,
                    bordercolor=p["head"], lightcolor=p["head"], darkcolor=p["head"],
                    focuscolor=p["head"])
-        s.configure("Ghost.TButton", padding=(16, 10), **btn)
-        s.configure("Small.TButton", padding=(11, 6), **btn)
+        s.configure("Ghost.TButton", padding=(18, 11), font=(fam, 11), **btn)
         s.map("Ghost.TButton", background=[("active", p["border"])])
-        s.map("Small.TButton", background=[("active", p["border"])])
-        s.configure("Card.TCheckbutton", background=p["card"], foreground=p["fg"],
-                    focuscolor=p["card"], indicatorcolor=p["field"])
-        s.map("Card.TCheckbutton", background=[("active", p["card"])],
-              indicatorcolor=[("selected", p["accent"])])
-        s.configure("Card.Horizontal.TScale", background=p["accent"],
-                    troughcolor=p["border"], bordercolor=p["card"],
-                    lightcolor=p["accent"], darkcolor=p["accent"])
 
+        # tabs without the dotted focus rectangle
+        s.layout("TNotebook.Tab", [("Notebook.tab", {"sticky": "nswe", "children": [
+            ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
+                ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
         s.configure("TNotebook", background=p["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
         s.configure("TNotebook.Tab", background=p["bg"], foreground=p["muted"],
-                    padding=(16, 9), borderwidth=0, font=(fam, 10, "bold"))
+                    padding=(24, 11), borderwidth=0, font=(fam, 11, "bold"))
         s.map("TNotebook.Tab", background=[("selected", p["card"])],
-              foreground=[("selected", p["accent_hover"])])
+              foreground=[("selected", p["accent_hover"]), ("active", p["fg"])])
         s.configure("Vertical.TScrollbar", background=p["border"], troughcolor=p["card"],
                     bordercolor=p["card"], arrowcolor=p["muted"], lightcolor=p["border"],
                     darkcolor=p["border"], gripcount=0)
+        s.map("Vertical.TScrollbar", background=[("active", p["head"])])
 
         for w, role in self._reg:
             if role == "banner":
@@ -392,11 +371,21 @@ class App(tk.Tk):
                 w.config(bg=p["banner"], fg="#ffffff")
             elif role == "banner_sub":
                 w.config(bg=p["banner"], fg=p["banner_sub"])
+            elif role.startswith("chip:"):
+                w.config(bg=p["banner"], fg=BAR_COLORS[role.split(":")[1]])
             elif role == "accent_line":
                 w.config(bg=p["accent"])
             elif role == "bordered":
                 w.config(bg=p["card"], highlightbackground=p["border"],
                          highlightcolor=p["border"])
+            elif role == "card_fg":
+                w.config(bg=p["card"], fg=p["fg"])
+            elif role == "card_muted":
+                w.config(bg=p["card"], fg=p["muted"])
+            elif role == "badge":
+                w.config(bg=p["card"], fg=p["hit_fg"])
+            elif role.startswith("dot:"):
+                w.config(bg=p["card"], fg=BAR_COLORS[role.split(":")[1]])
             elif role == "stat_card":
                 w.config(bg=p["field"], highlightbackground=p["border"],
                          highlightcolor=p["border"])
@@ -418,39 +407,13 @@ class App(tk.Tk):
             raise ValueError
         return pages
 
-    def _update_hint(self, *_):
-        if not self.ref_var.get().strip():
-            self.hint.config(text="Type a reference string such as 7 0 1 2 0 3.",
-                             style="Muted.Card.TLabel")
-            return
-        try:
-            pages = self._parse_pages()
-            frames = int(self.frames_var.get())
-        except (ValueError, tk.TclError):
-            self.hint.config(text="Use whole numbers separated by spaces or commas, "
-                                  "and a frame count from 1 to 10.",
-                             style="Err.Card.TLabel")
-            return
-        distinct = len(set(pages))
-        msg = f"{len(pages)} references, {distinct} distinct pages"
-        if frames >= distinct:
-            msg += f". {frames} frames hold every page, so only first-time faults occur"
-        self.hint.config(text=msg, style="Muted.Card.TLabel")
-
     # -- actions
-    def randomize(self):
-        n = random.randint(12, 20)
-        self.ref_var.set(" ".join(str(random.randint(0, 9)) for _ in range(n)))
-
     def clear(self):
-        self._stop()
         self.ref_var.set("")
         self.results, self.faults = None, {}
-        self.shown = self.total = 0
-        self.scrub.configure(to=1)
         self.status.config(text="Cleared. Enter a reference string and press Run.")
-        self._refresh()
-        self._draw_compare()
+        self._update_stats()
+        self._redraw_all()
 
     def run(self):
         try:
@@ -465,155 +428,48 @@ class App(tk.Tk):
                 "and a frame count between 1 and 10.")
             return
 
-        self._stop()
         res = {name: algo(pages, frames) for name, algo in ALGORITHMS.items()}
         self.results = (pages, frames, res)
         self.faults = {n: sum(r[1]) for n, r in res.items()}
 
-        self.total = len(pages)
-        self.scrub.configure(to=max(1, self.total))
-        autoplay = self.auto_var.get() and self.total > 1
-        self.shown = 0 if autoplay else self.total
         for cv in self.canvases.values():
             cv.yview_moveto(0)
 
         best_val = min(self.faults.values())
         best = [n for n, f in self.faults.items() if f == best_val]
         self.status.config(
-            text=f"{self.total} references, {frames} frame{'s' if frames != 1 else ''}. "
+            text=f"{len(pages)} references, {frames} frame{'s' if frames != 1 else ''}. "
                  f"Fewest faults: {', '.join(best)} ({best_val}).")
 
-        self._refresh()
-        self._draw_compare()
-        if autoplay:
-            self.playing = True
-            self._tick()
-
-    # -- playback
-    def _delay(self):
-        return int(1000 * (0.7 ** (self.speed_var.get() - 1)))
-
-    def _stop(self):
-        if self.anim_job is not None:
-            self.after_cancel(self.anim_job)
-            self.anim_job = None
-        self.playing = False
-
-    def _goto(self, k):
-        if not self.results:
-            return
-        self._stop()
-        self.shown = max(0, min(self.total, k))
-        self._refresh()
-
-    def _toggle_play(self):
-        if not self.results:
-            return
-        if self.playing:
-            self._stop()
-            self._refresh()
-            return
-        if self.shown >= self.total:
-            self.shown = 0
-        self.playing = True
-        self._tick()
-
-    def _tick(self):
-        if not self.playing:
-            return
-        self.shown += 1
-        if self.shown >= self.total:
-            self._stop()
-        else:
-            self.anim_job = self.after(self._delay(), self._tick)
-        self._refresh()
-
-    def _on_scrub(self, value):
-        if self._lock or not self.results:
-            return
-        k = int(round(float(value)))
-        if k != self.shown:
-            self._stop()
-            self.shown = k
-            self._refresh()
-
-    def _refresh(self):
         self._update_stats()
-        self._update_progress()
-        self._redraw_current()
-
-    def _update_progress(self):
-        self.step_lbl.config(text=f"Step {self.shown} / {self.total}")
-        self._lock = True
-        try:
-            self.scrub.set(self.shown)
-        finally:
-            self._lock = False
-        if self.playing:
-            text = "Pause"
-        elif self.total and self.shown >= self.total:
-            text = "Replay"
-        else:
-            text = "Play"
-        self.play_btn.config(text=text)
+        self._redraw_all()
 
     def _update_stats(self):
-        k = self.shown
         for name in ALGORITHMS:
             sv = self.stat_values[name]
-            if not self.results or k == 0:
+            if not self.results:
                 for lbl in sv.values():
                     lbl.config(text="-")
                 continue
             _, flags, evicted = self.results[2][name]
-            faults = sum(flags[:k])
-            hits = k - faults
+            total = len(flags)
+            faults = sum(flags)
+            hits = total - faults
             sv["faults"].config(text=str(faults))
             sv["hits"].config(text=str(hits))
-            sv["hit_ratio"].config(text=f"{hits / k:.1%}")
-            sv["evictions"].config(text=str(sum(e is not None for e in evicted[:k])))
+            sv["hit_ratio"].config(text=f"{hits / total:.1%}")
+            sv["evictions"].config(text=str(sum(e is not None for e in evicted)))
 
-    # -- export
-    def export_csv(self):
-        if not self.results:
-            messagebox.showinfo("Nothing to export", "Run a simulation first.")
-            return
-        path = filedialog.asksaveasfilename(
-            defaultextension=".csv", filetypes=[("CSV file", "*.csv")],
-            initialfile="page_replacement.csv")
-        if not path:
-            return
-        pages, frames, res = self.results
-        try:
-            with open(path, "w", newline="", encoding="utf-8") as fh:
-                w = csv.writer(fh)
-                w.writerow(["Algorithm", "Step", "Page"]
-                           + [f"Frame {i + 1}" for i in range(frames)]
-                           + ["Result", "Evicted"])
-                for name, (hist, flags, ev) in res.items():
-                    for i, pg in enumerate(pages):
-                        state = hist[i] + [""] * (frames - len(hist[i]))
-                        w.writerow([name, i + 1, pg] + state
-                                   + ["Miss" if flags[i] else "Hit",
-                                      "" if ev[i] is None else ev[i]])
-        except OSError as err:
-            messagebox.showerror("Export failed", str(err))
-            return
-        self.status.config(text=f"Saved results to {path}")
-
-    def copy_summary(self):
-        if not self.results:
-            messagebox.showinfo("Nothing to copy", "Run a simulation first.")
-            return
-        pages, frames, _ = self.results
-        total = len(pages)
-        lines = [f"Reference string: {' '.join(map(str, pages))}", f"Frames: {frames}", "",
-                 f"{'Algorithm':<10}{'Faults':>8}{'Hits':>7}{'Hit ratio':>12}"]
-        for name, f in self.faults.items():
-            lines.append(f"{name:<10}{f:>8}{total - f:>7}{(total - f) / total:>12.1%}")
-        self.clipboard_clear()
-        self.clipboard_append("\n".join(lines))
-        self.status.config(text="Summary copied to the clipboard.")
+        best = min(self.faults.values()) if self.faults else None
+        worst = max(self.faults.values()) if self.faults else None
+        for name, (val, badge) in self.sum_rows.items():
+            if not self.faults:
+                val.config(text="-")
+                badge.config(text="")
+                continue
+            f = self.faults[name]
+            val.config(text=f"{f} fault{'s' if f != 1 else ''}")
+            badge.config(text="BEST" if f == best and best != worst else "")
 
     # -- drawing
     def _redraw_all(self):
@@ -626,48 +482,44 @@ class App(tk.Tk):
         if i < len(names):
             self._redraw_table(names[i])
 
-    def _placeholder(self, cv, text):
+    def _placeholder(self, cv, title, hint):
         cv.delete("all")
         w, h = cv.winfo_width(), cv.winfo_height()
         if w < 50:
             return
         cv.configure(scrollregion=(0, 0, w, h))
         cv.yview_moveto(0)
-        cv.create_text(w / 2, max(h / 2, 40), text=text, fill=self.p["muted"],
-                       font=self.F(11))
+        cy = max(h / 2, 60)
+        cv.create_text(w / 2, cy - 14, text=title, fill=self.p["fg"], font=self.F(15, "bold"))
+        cv.create_text(w / 2, cy + 14, text=hint, fill=self.p["muted"], font=self.F(11))
 
     @staticmethod
-    def _ensure_visible(cv, y, height, region_h):
-        f0, f1 = cv.yview()
-        top, bottom = (y - 6) / region_h, (y + height + 6) / region_h
-        if bottom > f1:
-            cv.yview_moveto(bottom - (f1 - f0))
-        elif top < f0:
-            cv.yview_moveto(top)
+    def _geom(frames, view_w):
+        """Column layout shared by the sticky header and the table body."""
+        ncols = frames + 3                       # page, frames..., result, evicted
+        cw = max(64, min(120, max(view_w - 36, 300) / ncols))
+        table_w = cw * ncols
+        off = max(12, (view_w - table_w) / 2)
+        return ncols, cw, off, table_w
 
     def _redraw_table(self, name):
-        """Portrait table: one row per reference; Page | Frames | Result | Evicted."""
-        cv, p = self.canvases[name], self.p
+        """Table: one row per reference; Page | Frames | Result | Evicted."""
+        cv, hd, p = self.canvases[name], self.heads[name], self.p
         if cv.winfo_width() < 50:
             return
+        hd.delete("all")
         if not self.results:
-            self._placeholder(cv, "No results yet. Press Run simulation.")
+            self._placeholder(cv, "No results yet", "Press Run simulation to see the table.")
             return
 
         pages, frames, res = self.results
         history, flags, evicted = res[name]
-        total, shown = len(pages), self.shown
+        total = len(pages)
         cv.delete("all")
 
-        tints = TINTS_DARK
-        coloured = self.color_var.get()
-
-        ncols = frames + 3                       # page, frames..., result, evicted
         view_w = cv.winfo_width()
-        cw = max(46, min(80, max(view_w - 36, 300) / ncols))
-        rh, gap, top = 36, 6, 10
-        table_w = cw * ncols
-        off = max(12, (view_w - table_w) / 2)
+        ncols, cw, off, table_w = self._geom(frames, view_w)
+        rh, gap, top = 44, 8, 10
 
         def cx(c):
             x = off + c * cw
@@ -676,72 +528,61 @@ class App(tk.Tk):
         def ry(r):
             return top + r * (rh + gap)
 
+        # sticky header
         heads = ["Page"] + [f"Frame {i + 1}" for i in range(frames)] + ["Result", "Evicted"]
         for c, text in enumerate(heads):
             x1, x2 = cx(c)
-            cv.create_text((x1 + x2) / 2, ry(0) + rh / 2, text=text.upper(), fill=p["muted"],
-                           font=self.F(8, "bold"))
-        cv.create_line(off, ry(0) + rh + 1, off + table_w, ry(0) + rh + 1, fill=p["border"])
+            hd.create_text((x1 + x2) / 2, 20, text=text.upper(), fill=p["muted"],
+                           font=self.F(9, "bold"))
+        hd.create_line(off, 39, off + table_w, 39, fill=p["border"])
 
-        for i in range(shown):
-            yy = ry(i + 1)
+        for i in range(total):
+            yy = ry(i)
             fault, state = flags[i], history[i]
             bg, fg = (p["miss"], p["miss_fg"]) if fault else (p["hit"], p["hit_fg"])
 
             x1, x2 = cx(0)
-            rrect(cv, x1, yy, x2, yy + rh, r=10,
-                  fill=tints[pages[i] % len(tints)] if coloured else p["head"], outline="")
+            tbg, tfg = page_colors(pages[i])
+            rrect(cv, x1, yy, x2, yy + rh, r=12, fill=tbg, outline="")
             cv.create_text((x1 + x2) / 2, yy + rh / 2, text=str(pages[i]),
-                           fill=p["fg"], font=self.F(11, "bold"))
+                           fill=tfg, font=self.M(14, "bold"))
 
             for f in range(frames):
                 x1, x2 = cx(f + 1)
                 val = state[f] if f < len(state) else None
                 if val is None:
-                    rrect(cv, x1, yy, x2, yy + rh, r=10, fill=p["empty"], outline="")
+                    rrect(cv, x1, yy, x2, yy + rh, r=12, fill=p["empty"], outline="")
                 elif val == pages[i]:
-                    rrect(cv, x1, yy, x2, yy + rh, r=10, fill=bg, outline="")
+                    rrect(cv, x1, yy, x2, yy + rh, r=12, fill=bg, outline=fg, width=1.5)
                     cv.create_text((x1 + x2) / 2, yy + rh / 2, text=str(val), fill=fg,
-                                   font=self.F(11, "bold"))
+                                   font=self.M(14, "bold"))
                 else:
-                    if coloured:
-                        rrect(cv, x1, yy, x2, yy + rh, r=10,
-                              fill=tints[val % len(tints)], outline="")
-                    else:
-                        rrect(cv, x1, yy, x2, yy + rh, r=10, fill=p["card"],
-                              outline=p["border"])
-                    cv.create_text((x1 + x2) / 2, yy + rh / 2, text=str(val), fill=p["fg"],
-                                   font=self.F(11))
+                    vbg, vfg = page_colors(val)
+                    rrect(cv, x1, yy, x2, yy + rh, r=12, fill=vbg, outline="")
+                    cv.create_text((x1 + x2) / 2, yy + rh / 2, text=str(val), fill=vfg,
+                                   font=self.M(14))
 
             x1, x2 = cx(frames + 1)
             rrect(cv, x1, yy, x2, yy + rh, r=rh / 2, fill=bg, outline="")
-            cv.create_text((x1 + x2) / 2, yy + rh / 2, text="Miss" if fault else "Hit",
-                           fill=fg, font=self.F(10, "bold"))
+            cv.create_text((x1 + x2) / 2, yy + rh / 2, text="MISS" if fault else "HIT",
+                           fill=fg, font=self.F(11, "bold"))
 
             x1, x2 = cx(frames + 2)
             ev = evicted[i]
             cv.create_text((x1 + x2) / 2, yy + rh / 2, text="-" if ev is None else str(ev),
                            fill=p["muted"] if ev is None else p["miss_fg"],
-                           font=self.F(10, "bold" if ev is not None else "normal"))
+                           font=self.M(13, "bold" if ev is not None else "normal"))
 
-        # highlight the step currently being shown
-        if 0 < shown < total:
-            yy = ry(shown)
-            rrect(cv, off - 4, yy - 3, off + table_w + 4, yy + rh + 3, r=12,
-                  fill="", outline=p["accent"], width=2)
-
-        ly = ry(total + 1) + 6
+        ly = ry(total) + 8
         for j, (txt, bg, fg) in enumerate([("Page loaded (fault)", p["miss"], p["miss_fg"]),
                                            ("Page found (hit)", p["hit"], p["hit_fg"])]):
-            lx = off + j * 190
-            rrect(cv, lx, ly, lx + 16, ly + 16, r=5, fill=bg, outline="")
-            cv.create_text(lx + 24, ly + 8, text=txt, anchor="w", fill=p["muted"],
-                           font=self.F(9))
+            lx = off + j * 220
+            rrect(cv, lx, ly, lx + 20, ly + 20, r=6, fill=bg, outline=fg)
+            cv.create_text(lx + 30, ly + 10, text=txt, anchor="w", fill=p["muted"],
+                           font=self.F(11))
 
-        region_h = ly + 30
+        region_h = ly + 40
         cv.configure(scrollregion=(0, 0, max(view_w, table_w + 24), region_h))
-        if 0 < shown and (self.playing or shown < total):
-            self._ensure_visible(cv, ry(shown), rh, region_h)
 
     def _draw_compare(self):
         cv, p = self.cmp_canvas, self.p
@@ -749,10 +590,11 @@ class App(tk.Tk):
         if w < 50:
             return
         if not self.faults:
-            self._placeholder(cv, "Run a simulation to compare the algorithms.")
+            self._placeholder(cv, "Nothing to compare yet",
+                              "Run a simulation to compare the algorithms.")
             return
 
-        H = max(h, 540)
+        H = max(h, 640)
         cv.delete("all")
         cv.configure(scrollregion=(0, 0, w, H))
         pages, frames, res = self.results
@@ -761,66 +603,68 @@ class App(tk.Tk):
         best = [n for n, f in self.faults.items() if f == best_val]
         worst = [n for n, f in self.faults.items() if f == worst_val]
 
-        cv.create_text(24, 22, text="Page faults by algorithm", anchor="w",
-                       fill=p["fg"], font=self.F(13, "bold"))
+        cv.create_text(24, 26, text="Page faults by algorithm", anchor="w",
+                       fill=p["fg"], font=self.F(17, "bold"))
         sub = ("All algorithms tie" if best_val == worst_val else
                f"Best: {', '.join(best)} ({best_val})   |   "
                f"Worst: {', '.join(worst)} ({worst_val})")
-        cv.create_text(24, 44, text=sub + "   |   lower is better", anchor="w",
-                       fill=p["muted"], font=self.F(9))
+        cv.create_text(24, 54, text=sub + "   |   lower is better", anchor="w",
+                       fill=p["muted"], font=self.F(11))
 
-        left, right, top, base = 56, w - 24, 90, H - 250
+        left, right, top, base = 60, w - 24, 110, H - 260
         mx = max(self.faults.values())
         step = max(1, math.ceil(max(mx, 1) / 5))
         axis_max = max(step, math.ceil(mx / step) * step)
         for v in range(0, axis_max + 1, step):
             yy = base - (base - top) * v / axis_max
             cv.create_line(left, yy, right, yy, fill=p["grid"], dash=(2, 4))
-            cv.create_text(left - 10, yy, text=str(v), anchor="e", fill=p["muted"],
-                           font=self.F(9))
+            cv.create_text(left - 12, yy, text=str(v), anchor="e", fill=p["muted"],
+                           font=self.M(10))
 
         slot = (right - left) / len(self.faults)
-        bw = min(80, slot * 0.5)
+        bw = min(110, slot * 0.5)
         for i, (name, f) in enumerate(self.faults.items()):
             cx = left + slot * i + slot / 2
             bh = (base - top) * f / axis_max
             if f > 0:
-                rrect(cv, cx - bw / 2, base - bh, cx + bw / 2, base + 10, r=10,
+                rrect(cv, cx - bw / 2, base - bh, cx + bw / 2, base + 10, r=12,
                       fill=BAR_COLORS[name], outline="")
                 cv.create_rectangle(cx - bw / 2 - 1, base, cx + bw / 2 + 1, base + 12,
                                     fill=p["card"], outline="")   # flatten bar bottom
-            cv.create_text(cx, base - bh - 14, text=str(f), fill=p["fg"],
-                           font=self.F(12, "bold"))
+            cv.create_text(cx, base - bh - 16, text=str(f), fill=p["fg"],
+                           font=self.M(16, "bold"))
             if f == best_val and best_val != worst_val:
-                cv.create_text(cx, base - bh - 32, text="BEST", fill=p["hit_fg"],
-                               font=self.F(8, "bold"))
-            cv.create_text(cx, base + 22, text=name, fill=p["fg"], font=self.F(11, "bold"))
-            cv.create_text(cx, base + 40, text=f"{(total - f) / total:.0%} hit ratio",
-                           fill=p["muted"], font=self.F(9))
+                cv.create_text(cx, base - bh - 38, text="BEST", fill=p["hit_fg"],
+                               font=self.F(10, "bold"))
+            cv.create_text(cx, base + 28, text=name, fill=BAR_COLORS[name],
+                           font=self.F(13, "bold"))
+            cv.create_text(cx, base + 48, text=f"{(total - f) / total:.0%} hit ratio",
+                           fill=p["muted"], font=self.F(11))
         cv.create_line(left, base, right, base, fill=p["border"], width=2)
 
         # fault timeline: one strip per algorithm, one square per reference
-        ty = base + 74
+        ty = base + 90
         cv.create_text(24, ty, text="Fault timeline", anchor="w", fill=p["fg"],
-                       font=self.F(11, "bold"))
-        for j, (txt, bg) in enumerate((("Miss", p["miss"]), ("Hit", p["hit"]))):
-            lx = right - 120 + j * 62
-            rrect(cv, lx, ty - 7, lx + 14, ty + 7, r=4, fill=bg, outline="")
-            cv.create_text(lx + 20, ty, text=txt, anchor="w", fill=p["muted"],
-                           font=self.F(9))
-        x0 = 96
-        cell = min(28, (right - x0) / total)
+                       font=self.F(14, "bold"))
+        for j, (txt, bg, fg) in enumerate((("Miss", p["miss"], p["miss_fg"]),
+                                           ("Hit", p["hit"], p["hit_fg"]))):
+            lx = right - 140 + j * 72
+            rrect(cv, lx, ty - 8, lx + 16, ty + 8, r=4, fill=bg, outline=fg)
+            cv.create_text(lx + 24, ty, text=txt, anchor="w", fill=p["muted"],
+                           font=self.F(11))
+        x0 = 110
+        cell = min(36, (right - x0) / total)
         for j, name in enumerate(ALGORITHMS):
-            yy = ty + 20 + j * 28
-            cv.create_text(24, yy + 11, text=name, anchor="w", fill=p["muted"],
-                           font=self.F(9, "bold"))
+            yy = ty + 24 + j * 36
+            cv.create_text(24, yy + 14, text=name, anchor="w", fill=BAR_COLORS[name],
+                           font=self.F(11, "bold"))
             for i, fault in enumerate(res[name][1]):
                 bg, fg = (p["miss"], p["miss_fg"]) if fault else (p["hit"], p["hit_fg"])
                 x = x0 + i * cell
-                rrect(cv, x, yy, x + cell - 2, yy + 22, r=5, fill=bg, outline="")
-                if cell >= 18:
-                    cv.create_text(x + (cell - 2) / 2, yy + 11, text=str(pages[i]),
-                                   fill=fg, font=self.F(8, "bold"))
+                rrect(cv, x, yy, x + cell - 3, yy + 28, r=6, fill=bg, outline="")
+                if cell >= 20:
+                    cv.create_text(x + (cell - 3) / 2, yy + 14, text=str(pages[i]),
+                                   fill=fg, font=self.M(10, "bold"))
 
 
 if __name__ == "__main__":
